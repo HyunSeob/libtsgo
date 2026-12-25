@@ -2049,6 +2049,9 @@ type WriteFileData struct {
 type WriteFile func(fileName tspath.RootedFilePath, text string, data *WriteFileData) error
 
 type EmitOptions struct {
+	// CheckOutput receives the prospective byte size before each writer
+	// growth or reservation. Use single-threaded emit to abort via panic.
+	CheckOutput       func(size int)
 	TargetSourceFiles []*ast.SourceFile // Source files to emit. If `nil`, emits all files
 	EmitOnly          EmitOnly
 	ForceEmit         bool
@@ -2091,7 +2094,7 @@ func (p *Program) Emit(ctx context.Context, options EmitOptions) *EmitResult {
 	newLine := p.Options().NewLine.GetNewLineCharacter()
 	writerPool := &sync.Pool{
 		New: func() any {
-			return printer.NewTextWriter(newLine, 0)
+			return printer.NewCheckedTextWriter(newLine, 0, options.CheckOutput)
 		},
 	}
 	wg := core.NewWorkGroup(core.WorkGroupConcurrency(p.SingleThreaded()))
@@ -2121,6 +2124,22 @@ func (p *Program) Emit(ctx context.Context, options EmitOptions) *EmitResult {
 			tr: p.hosts.Tracing,
 		})
 	}
+	printFile := func(emitter *emitter) {
+		if ctx.Err() != nil {
+			return
+		}
+		// take an unused writer
+		writer := writerPool.Get().(printer.EmitTextWriter)
+		writer.Clear()
+
+		// attach writer and print
+		emitter.writer = writer
+		emitter.print()
+		emitter.writer = nil
+
+		// put the writer back in the pool
+		writerPool.Put(writer)
+	}
 	transformFile := func(emitter *emitter) {
 		if ctx.Err() != nil {
 			return
@@ -2138,22 +2157,10 @@ func (p *Program) Emit(ctx context.Context, options EmitOptions) *EmitResult {
 			DeclarationMap: options.ForceEmit && options.EmitOnly == EmitOnlyDts,
 		})
 		emitter.transform()
-	}
-	printFile := func(emitter *emitter) {
-		if ctx.Err() != nil {
-			return
+		// Keep the checker context installed through single-threaded printing.
+		if p.SingleThreaded() {
+			printFile(emitter)
 		}
-		// take an unused writer
-		writer := writerPool.Get().(printer.EmitTextWriter)
-		writer.Clear()
-
-		// attach writer and print
-		emitter.writer = writer
-		emitter.print()
-		emitter.writer = nil
-
-		// put the writer back in the pool
-		writerPool.Put(writer)
 	}
 	if p.compilerCheckerPool != nil && !p.SingleThreaded() {
 		// Transform the files of each checker in one task. Transforming can create types and resolve symbols, so a
@@ -2192,7 +2199,9 @@ func (p *Program) Emit(ctx context.Context, options EmitOptions) *EmitResult {
 			}
 			wg.Queue(func() {
 				transformFile(emitter)
-				printFile(emitter)
+				if !p.SingleThreaded() {
+					printFile(emitter)
+				}
 			})
 		}
 	}

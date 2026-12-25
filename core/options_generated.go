@@ -158,6 +158,7 @@ type CompilerOptions struct {
 	All                 Tristate                   `json:"all,omitzero" internal:"true"`
 	RunExternalCode     Tristate                   `json:"runExternalCode,omitzero" internal:"true"`
 	PprofDir            tspath.RootedDirectoryPath `json:"pprofDir,omitzero" internal:"true"`
+	CheckerLimits       CheckerLimits              `json:"-" internal:"true"`
 	SingleThreaded      Tristate                   `json:"singleThreaded,omitzero" internal:"true"`
 	Quiet               Tristate                   `json:"quiet,omitzero" internal:"true"`
 	Checkers            *int                       `json:"checkers,omitzero" internal:"true"`
@@ -296,6 +297,7 @@ func (options *CompilerOptions) Clone() *CompilerOptions {
 		All:                                     options.All,
 		RunExternalCode:                         options.RunExternalCode,
 		PprofDir:                                options.PprofDir,
+		CheckerLimits:                           options.CheckerLimits,
 		SingleThreaded:                          options.SingleThreaded,
 		Quiet:                                   options.Quiet,
 		Checkers:                                options.Checkers,
@@ -701,6 +703,9 @@ func (options *CompilerOptions) Equals(other *CompilerOptions) bool {
 		return false
 	}
 	if options.PprofDir != other.PprofDir {
+		return false
+	}
+	if options.CheckerLimits != other.CheckerLimits {
 		return false
 	}
 	if options.SingleThreaded != other.SingleThreaded {

@@ -3,6 +3,8 @@
 package parser
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -67,6 +69,11 @@ const (
 type Parser struct {
 	scanner *scanner.Scanner
 	factory ast.NodeFactory
+
+	// Outside ParserState so speculative rewinds never refund work.
+	ctx          context.Context
+	limits       ParseLimits
+	steps, depth int
 
 	opts       ast.SourceFileParseOptions
 	sourceText string
@@ -136,9 +143,30 @@ func putParser(p *Parser) {
 	parserPool.Put(p)
 }
 
+// ParseLimits bounds scans, speculation marks and finished nodes, and the
+// combined nesting of type and assignment parsing. Zero disables each limit.
+type ParseLimits struct {
+	MaxSteps, MaxDepth int
+}
+
+// ErrParseLimit is raised when an enabled parser budget is exhausted.
+var ErrParseLimit = errors.New("parsing limit exceeded")
+
 func ParseSourceFile(opts ast.SourceFileParseOptions, sourceText string, scriptKind core.ScriptKind) *ast.SourceFile {
+	return ParseSourceFileWithLimits(nil, opts, sourceText, scriptKind, ParseLimits{})
+}
+
+// ParseSourceFileWithLimits panics with ErrParseLimit on exhaustion or
+// ctx.Err() on cancellation. A nil context disables cancellation polling.
+func ParseSourceFileWithLimits(ctx context.Context, opts ast.SourceFileParseOptions, sourceText string, scriptKind core.ScriptKind, limits ParseLimits) *ast.SourceFile {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			panic(err)
+		}
+	}
 	p := getParser()
 	defer putParser(p)
+	p.ctx, p.limits = ctx, limits
 	p.initializeState(opts, sourceText, scriptKind)
 	p.nextToken()
 	if p.scriptKind == core.ScriptKindJSON {
@@ -146,6 +174,30 @@ func ParseSourceFile(opts ast.SourceFileParseOptions, sourceText string, scriptK
 	}
 	return p.parseSourceFileWorker()
 }
+
+func (p *Parser) chargeStep() {
+	if p.ctx == nil && p.limits.MaxSteps == 0 {
+		return
+	}
+	p.steps++
+	if p.limits.MaxSteps > 0 && p.steps > p.limits.MaxSteps {
+		panic(ErrParseLimit)
+	}
+	if p.ctx != nil && p.steps%256 == 0 {
+		if err := p.ctx.Err(); err != nil {
+			panic(err)
+		}
+	}
+}
+
+func (p *Parser) enterNested() {
+	p.depth++
+	if p.depth > p.limits.MaxDepth {
+		panic(ErrParseLimit)
+	}
+}
+
+func (p *Parser) leaveNested() { p.depth-- }
 
 func (p *Parser) initializeClosures() {
 	p.setParentFromContext = func(n *ast.Node) bool {
@@ -356,6 +408,7 @@ type ParserState struct {
 }
 
 func (p *Parser) mark() ParserState {
+	p.chargeStep()
 	return ParserState{
 		scannerState:                p.scanner.Mark(),
 		contextFlags:                p.contextFlags,
@@ -397,11 +450,11 @@ func (p *Parser) nextToken() ast.Kind {
 		// issue a parse error for the escape
 		p.parseErrorAtCurrentToken(diagnostics.Keywords_cannot_contain_escape_characters)
 	}
-	p.token = p.scanner.Scan()
-	return p.token
+	return p.nextTokenWithoutCheck()
 }
 
 func (p *Parser) nextTokenWithoutCheck() ast.Kind {
+	p.chargeStep()
 	p.token = p.scanner.Scan()
 	return p.token
 }
@@ -2740,6 +2793,10 @@ func (p *Parser) parseExportSpecifier() *ast.Node {
 // TYPES
 
 func (p *Parser) parseType() *ast.TypeNode {
+	if p.limits.MaxDepth > 0 {
+		p.enterNested()
+		defer p.leaveNested()
+	}
 	saveContextFlags := p.contextFlags
 	p.setContextFlags(ast.NodeFlagsTypeExcludesFlags, false)
 	var typeNode *ast.TypeNode
@@ -4232,6 +4289,10 @@ func (p *Parser) parseAssignmentExpressionOrHigher() *ast.Expression {
 }
 
 func (p *Parser) parseAssignmentExpressionOrHigherWorker(allowReturnTypeInArrowFunction bool) *ast.Expression {
+	if p.limits.MaxDepth > 0 {
+		p.enterNested()
+		defer p.leaveNested()
+	}
 	//  AssignmentExpression[in,yield]:
 	//      1) ConditionalExpression[?in,?yield]
 	//      2) LeftHandSideExpression = AssignmentExpression[?in,?yield]
@@ -6118,6 +6179,7 @@ func (p *Parser) finishNode(node *ast.Node, pos int) *ast.Node {
 }
 
 func (p *Parser) finishNodeWithEnd(node *ast.Node, pos int, end int) *ast.Node {
+	p.chargeStep()
 	node.Loc = core.NewTextRange(pos, end)
 	node.Flags |= p.contextFlags
 	if p.hasParseError {

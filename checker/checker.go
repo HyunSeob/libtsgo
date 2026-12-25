@@ -5,6 +5,7 @@ package checker
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"iter"
 	"maps"
@@ -635,6 +636,8 @@ type Checker struct {
 	arrayVariances                              []VarianceFlags
 	globals                                     ast.SymbolTable
 	evaluate                                    evaluator.Evaluator
+	literalBudget                               evaluator.LiteralBudget
+	typeElements                                int
 	stringLiteralTypes                          map[string]*Type
 	numberLiteralTypes                          map[jsnum.Number]*Type
 	nanType                                     *Type
@@ -976,7 +979,9 @@ func NewChecker(program Program, tracer *Tracer) (*Checker, *sync.Mutex) {
 	c.canCollectSymbolAliasAccessibilityData = c.compilerOptions.VerbatimModuleSyntax.IsFalseOrUnknown()
 	c.arrayVariances = []VarianceFlags{VarianceFlagsCovariant}
 	c.globals = ast.NewSymbolTableWithCapacity(countGlobalSymbols(c.files))
-	c.evaluate = evaluator.NewEvaluator(c.evaluateEntity, ast.OEKParentheses)
+	limits := c.compilerOptions.CheckerLimits
+	c.literalBudget = evaluator.LiteralBudget{MaxSingle: limits.MaxLiteralBytes, MaxTotal: limits.MaxTotalLiteralBytes}
+	c.evaluate = evaluator.NewEvaluatorWithBudget(c.evaluateEntity, ast.OEKParentheses, &c.literalBudget)
 	c.stringLiteralTypes = make(map[string]*Type)
 	c.numberLiteralTypes = make(map[jsnum.Number]*Type)
 	c.bigintLiteralTypes = make(map[jsnum.PseudoBigInt]*Type)
@@ -2270,8 +2275,21 @@ func (c *Checker) getSymbol(symbols ast.SymbolTable, name string, meaning ast.Sy
 	return nil
 }
 
-func (c *Checker) checkSourceFile(ctx context.Context, sourceFile *ast.SourceFile, checkUnused bool) {
+// UseContext scopes cancellation to an exclusively held checker. Defer the
+// returned restore function and discard the checker after cancellation.
+func (c *Checker) UseContext(ctx context.Context) func() {
+	prev := c.ctx
 	c.ctx = ctx
+	return func() {
+		if c.isCanceled() {
+			c.wasCanceled = true
+		}
+		c.ctx = prev
+	}
+}
+
+func (c *Checker) checkSourceFile(ctx context.Context, sourceFile *ast.SourceFile, checkUnused bool) {
+	defer c.UseContext(ctx)()
 	links := c.sourceFileLinks.Get(sourceFile)
 	if !links.typeChecked {
 		if tr := c.tracer; tr != nil {
@@ -2300,10 +2318,6 @@ func (c *Checker) checkSourceFile(ctx context.Context, sourceFile *ast.SourceFil
 		}
 		links.unusedChecked = true
 	}
-	if c.isCanceled() {
-		c.wasCanceled = true
-	}
-	c.ctx = nil
 }
 
 func (c *Checker) checkSourceElements(nodes []*ast.Node) {
@@ -7776,6 +7790,9 @@ func (c *Checker) checkExpression(node *ast.Node) *Type {
 }
 
 func (c *Checker) checkExpressionEx(node *ast.Node, checkMode CheckMode) *Type {
+	if c.isCanceled() {
+		return c.errorType
+	}
 	if tr := c.tracer; tr != nil {
 		defer tr.Push(tracing.PhaseCheck, "checkExpression", map[string]any{"kind": node.Kind, "pos": node.Pos(), "end": node.End(), "path": ast.GetSourceFileOfNode(node).FileName()}, false)()
 	}
@@ -13906,6 +13923,9 @@ func (c *Checker) hasDefaultValue(node *ast.Node) bool {
 }
 
 func (c *Checker) isConstContext(node *ast.Node) bool {
+	if c.isCanceled() {
+		return false
+	}
 	parent := node.Parent
 	return ast.IsConstAssertion(parent) ||
 		c.isInlineImportAttributes(node) ||
@@ -14288,6 +14308,9 @@ func (c *Checker) addDeferredDiagnostic(callback func()) {
 
 func (c *Checker) produceDeferredDiagnostics() {
 	for _, cb := range c.deferredDiagnosticCallbacks {
+		if c.isCanceled() {
+			break
+		}
 		cb()
 	}
 	c.deferredDiagnosticCallbacks = nil
@@ -14378,8 +14401,28 @@ func (c *Checker) hasParseDiagnostics(sourceFile *ast.SourceFile) bool {
 	return len(sourceFile.Diagnostics()) > 0
 }
 
+// ErrTypeLimit is raised on exhaustion of either type expansion budget.
+var ErrTypeLimit = errors.New("type expansion limit exceeded")
+
+func (c *Checker) checkTypeBudget() {
+	if limit := c.compilerOptions.CheckerLimits.MaxTypes; limit > 0 && uint64(c.TypeCount)+uint64(c.SymbolCount)+uint64(c.TotalInstantiationCount) > uint64(limit) {
+		panic(ErrTypeLimit)
+	}
+}
+
+// A large tuple or union can share every type with an existing one.
+func (c *Checker) chargeTypeElements(n int) {
+	if limit := c.compilerOptions.CheckerLimits.MaxTypeElements; limit > 0 {
+		if n > limit-c.typeElements {
+			panic(ErrTypeLimit)
+		}
+		c.typeElements += n
+	}
+}
+
 func (c *Checker) newSymbol(flags ast.SymbolFlags, name string) *ast.Symbol {
 	c.SymbolCount++
+	c.checkTypeBudget()
 	result := c.symbolWithDataArena.New().Initialize()
 	result.SetFlags(flags | ast.SymbolFlagsTransient)
 	result.SetName(name)
@@ -14388,6 +14431,7 @@ func (c *Checker) newSymbol(flags ast.SymbolFlags, name string) *ast.Symbol {
 
 func (c *Checker) newSharedDataSymbol(symbol *ast.Symbol) *ast.Symbol {
 	c.SymbolCount++
+	c.checkTypeBudget()
 	result := c.symbolArena.New()
 	result.SetFlags(symbol.Flags() | ast.SymbolFlagsTransient)
 	result.SetSymbolData(symbol)
@@ -21638,6 +21682,7 @@ func (c *Checker) resolveMappedTypeMembers(t *Type) {
 	templateModifiers := getMappedTypeModifiers(t)
 	include := TypeFlagsStringOrNumberLiteralOrUnique
 	addMemberForKeyTypeWorker := func(keyType *Type, propNameType *Type) {
+		c.chargeTypeElements(1)
 		// If the current iteration type constituent is a string literal type, create a property.
 		// Otherwise, for type string create a string index signature.
 		if isTypeUsableAsPropertyName(propNameType) {
@@ -22901,6 +22946,9 @@ func (c *Checker) instantiateType(t *Type, m *TypeMapper) *Type {
 }
 
 func (c *Checker) instantiateTypeWithAlias(t *Type, m *TypeMapper, alias *TypeAlias) *Type {
+	if c.isCanceled() {
+		return c.errorType
+	}
 	// Check for type variables in the alias, so things like `type Brand<T> = number & {}` can potentially be copied with new alias type args, despite them being unreferenced.
 	// This is the behavior most people using aliases expect, and prevents the cache from leaking type parameters outside their scope of validity.
 	// tests/cases/compiler/declarationEmitArrowFunctionNoRenaming.ts contains an example of this, which previously only worked in strada via some input node reuse logic instead.
@@ -22937,6 +22985,7 @@ func (c *Checker) instantiateTypeWithAlias(t *Type, m *TypeMapper, alias *TypeAl
 		}
 	}
 	c.TotalInstantiationCount++
+	c.checkTypeBudget()
 	c.instantiationCount++
 	c.instantiationStack = append(c.instantiationStack, t)
 	result := c.instantiateTypeWorker(t, m, alias)
@@ -23628,6 +23677,7 @@ func (c *Checker) instantiateTypeAlias(alias *TypeAlias, m *TypeMapper) *TypeAli
 }
 
 func (c *Checker) instantiateTypes(types []*Type, m *TypeMapper) []*Type {
+	c.chargeTypeElements(len(types))
 	return c.instantiateList(types, m, (*Checker).instantiateType)
 }
 
@@ -23668,6 +23718,9 @@ func (c *Checker) tryGetTypeFromTypeNode(node *ast.Node) *Type {
 }
 
 func (c *Checker) getTypeFromTypeNode(node *ast.Node) *Type {
+	if c.isCanceled() {
+		return c.errorType
+	}
 	return c.getConditionalFlowTypeOfType(c.getTypeFromTypeNodeWorker(node), node)
 }
 
@@ -24982,6 +25035,9 @@ func (c *Checker) computeConstantEnumMemberValue(member *ast.Node) evaluator.Res
 }
 
 func (c *Checker) evaluateEntity(expr *ast.Node, location *ast.Node) evaluator.Result {
+	if c.isCanceled() {
+		return evaluator.Result{}
+	}
 	switch expr.Kind {
 	case ast.KindIdentifier, ast.KindPropertyAccessExpression:
 		symbol := c.resolveEntityName(expr, ast.SymbolFlagsValue, true /*ignoreErrors*/, false, nil)
@@ -25272,6 +25328,9 @@ func (c *Checker) getConditionalType(root *ConditionalRoot, mapper *TypeMapper, 
 	// another (or, through recursion, possibly the same) conditional type. In the potentially tail-recursive
 	// cases we increment the tail recursion counter and stop after 1000 iterations.
 	for {
+		if c.isCanceled() {
+			return c.errorType
+		}
 		if tailCount == 1000 {
 			c.error(c.currentNode, diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite)
 			return c.errorType
@@ -25967,6 +26026,7 @@ func isUnaryTupleTypeNode(node *ast.Node) bool {
 
 func (c *Checker) newType(flags TypeFlags, objectFlags ObjectFlags, t *Type, kind typeKind) *Type {
 	c.TypeCount++
+	c.checkTypeBudget()
 	t.flags = flags
 	t.objectFlags = objectFlags &^ (ObjectFlagsCouldContainTypeVariablesComputed | ObjectFlagsCouldContainTypeVariables | ObjectFlagsMembersResolved)
 	t.id = TypeId(c.TypeCount)
@@ -26078,6 +26138,7 @@ func (c *Checker) createTypeReference(target *Type, typeArguments []*Type) *Type
 }
 
 func (c *Checker) createTypeReferenceEx(target *Type, typeArguments []*Type, objectFlags ObjectFlags) *Type {
+	c.chargeTypeElements(len(typeArguments))
 	id := getTypeListKey(typeArguments)
 	intf := target.AsInterfaceType()
 	if t, ok := intf.instantiations[id]; ok {
@@ -26793,6 +26854,7 @@ func (c *Checker) UnionTypes() iter.Seq[*Type] {
 }
 
 func (c *Checker) addTypesToUnion(sourceTypes []*Type, types []*Type) ([]*Type, TypeFlags) {
+	c.chargeTypeElements(len(sourceTypes))
 	var includes TypeFlags
 	addType := func(t *Type) {
 		flags := t.flags
@@ -26826,6 +26888,7 @@ func (c *Checker) addTypesToUnion(sourceTypes []*Type, types []*Type) ([]*Type, 
 		if t != lastType {
 			if t.flags&TypeFlagsUnion != 0 {
 				u := t.AsUnionType()
+				c.chargeTypeElements(len(u.types))
 				if t.alias != nil || u.origin != nil {
 					includes |= TypeFlagsUnion
 				}
@@ -30273,6 +30336,9 @@ const (
 )
 
 func (c *Checker) getTemplateLiteralType(texts []string, types []*Type) *Type {
+	if c.isCanceled() {
+		return c.errorType
+	}
 	unionIndex := core.FindIndex(types, func(t *Type) bool {
 		return t.flags&(TypeFlagsNever|TypeFlagsUnion) != 0
 	})
@@ -30290,7 +30356,11 @@ func (c *Checker) getTemplateLiteralType(texts []string, types []*Type) *Type {
 	var newTypes []*Type
 	var newTexts []string
 	var sb strings.Builder
-	sb.WriteString(texts[0])
+	// Include unresolved placeholders across builder resets.
+	used := 0
+	charge := func(n int) { c.literalBudget.Charge(used, n); used += n }
+	write := func(text string) { charge(len(text)); sb.WriteString(text) }
+	write(texts[0])
 	textLength := 0 // combined length of the segments already moved into newTexts
 	tooLarge := false
 	var addSpans func([]string, []*Type) bool
@@ -30298,20 +30368,21 @@ func (c *Checker) getTemplateLiteralType(texts []string, types []*Type) *Type {
 		for i, t := range types {
 			switch {
 			case t.flags&(TypeFlagsLiteral|TypeFlagsNull|TypeFlagsUndefined) != 0:
-				sb.WriteString(c.getTemplateStringForType(t))
-				sb.WriteString(texts[i+1])
+				write(c.getTemplateStringForType(t))
+				write(texts[i+1])
 			case t.flags&TypeFlagsTemplateLiteral != 0:
-				sb.WriteString(t.AsTemplateLiteralType().texts[0])
+				write(t.AsTemplateLiteralType().texts[0])
 				if !addSpans(t.AsTemplateLiteralType().texts, t.AsTemplateLiteralType().types) {
 					return false
 				}
-				sb.WriteString(texts[i+1])
+				write(texts[i+1])
 			case c.isGenericIndexType(t) || c.isPatternLiteralPlaceholderType(t):
+				charge(24) // string header and type pointer
 				newTypes = append(newTypes, t)
 				newTexts = append(newTexts, stringutil.CombineSurrogatePairs(sb.String()))
 				textLength += sb.Len()
 				sb.Reset()
-				sb.WriteString(texts[i+1])
+				write(texts[i+1])
 			default:
 				return false
 			}
@@ -30482,6 +30553,9 @@ func (c *Checker) getTypeOfPropertyOrIndexSignatureOfType(t *Type, name string) 
  * @returns the contextual type of an expression.
  */
 func (c *Checker) getContextualType(node *ast.Node, contextFlags ContextFlags) *Type {
+	if c.isCanceled() {
+		return nil
+	}
 	if node.Flags&ast.NodeFlagsInWithStatement != 0 {
 		// We cannot answer semantic questions within a with block, do not proceed any further
 		return nil

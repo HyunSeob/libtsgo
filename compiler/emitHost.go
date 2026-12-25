@@ -40,6 +40,10 @@ type emitHost struct {
 
 func newEmitHost(ctx context.Context, program *Program, file *ast.SourceFile) (*emitHost, func()) {
 	checker, done := program.GetTypeCheckerForFile(ctx, file)
+	if program.SingleThreaded() {
+		restore, release := checker.UseContext(ctx), done
+		done = func() { restore(); release() }
+	}
 	return &emitHost{
 		program:         program,
 		newEmitResolver: checker.NewEmitResolver,
