@@ -8,7 +8,7 @@ TypeScript 7 compiler in Go 1.27+. This snapshot tracks
 Pin a module version because the upstream internal APIs can change.
 
 ```sh
-go get github.com/HyunSeob/libtsgo@v0.1.0
+go get github.com/HyunSeob/libtsgo@v0.2.0
 ```
 
 The public packages include the parser, AST, binder, checker, compiler,
@@ -25,6 +25,13 @@ For a complete in-memory program, see [the tests](limits_test.go). Wrap
 `iovfs.From(libtsgo.Libraries, tspath.CaseSensitive)` with your own source
 file overlay. Pass it to `compiler.NewCompilerHost` with library directory
 `"/libs"` and set `core.CompilerOptions.Lib` to `[]string{"lib.es2020.d.ts"}`.
+
+For synchronous Goja hosts, import [`github.com/HyunSeob/libtsgo/gojalibs`](gojalibs/)
+and use `iovfs.From(gojalibs.Libraries, tspath.CaseSensitive)` with library
+directory `"/"` and the same `Lib` option. This preset omits Intl, shared
+memory, locale overloads and the global values eval, Function and Promise.
+Each preset embeds only its own declarations.
+
 Provide an emit `WriteFile` callback for a read-only filesystem.
 
 ## Optional resource limits

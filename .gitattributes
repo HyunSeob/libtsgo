@@ -1,3 +1,6 @@
 LICENSE -text -whitespace
 NOTICE.txt -text -whitespace
 libs/*.d.ts -text
+gojalibs/lib.*.d.ts linguist-vendored linguist-generated=true -text
+gojalibs/LICENSE -text -whitespace
+gojalibs/NOTICE.txt -text -whitespace
